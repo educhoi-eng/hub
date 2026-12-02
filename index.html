@@ -1785,10 +1785,40 @@ function whenScrollSettles(smooth, fn){
 /* ── 카드 ── */
 /* 검색 중이면, 그 말이 도구 안에도 있을 때 카드 제목 링크가 그 자리(?q=)로 바로 열립니다 */
 let QH_KEY = "", QH = new Map();
-function toolHref(s){
-  if (!query || !DEEP || !DEEP_QLINK.has(keyOf(s))) return s.u;
-  if (QH_KEY !== query){ QH_KEY = query; QH = new Map(deepSearch(query).map(h => [h.key, deepUrl(h)])); }
-  return QH.get(keyOf(s)) || s.u;
+/* 이 도구 안에서 질문과 가장 많이 겹치는 문장 찾기.
+   ① 질문 낱말이 모두(또는 대부분) 들어 있는 문장 → ② 없으면 비슷한 말(생기부→생활기록부, 학폭→학교폭력)까지 넣어
+   가장 많이 겹치는 문장. 찾으면 도구를 그 자리(?q=)로 엽니다. */
+function siteDeepHit(s, q){
+  if (!DEEP || !q) return null;
+  const key = keyOf(s);
+  const full = deepSearch(q).find(x => x.key === key); if (full) return full;
+  const d = DEEP.find(x => x.key === key); if (!d) return null;
+  const tw = new Map();
+  deepWords(q).forEach(w => tw.set(w, 1));
+  queryTerms(q).forEach(({ w, wt }) => { w = String(w).toLowerCase(); if (w.length >= 2 && wt >= 0.5 && !tw.has(w)) tw.set(w, Math.min(wt, 1)); });
+  const ws = [...tw.keys()]; if (!ws.length) return null;
+  let best = -1, bs = 0, bw = [], cnt = 0;
+  d.norm.forEach((n, i) => {
+    const hit = ws.filter(w => n.includes(w.replace(/\s+/g, "")) || n.includes(w));
+    if (!hit.length) return;
+    cnt++;
+    /* 겹친 낱말 수가 먼저, 같으면 긴 낱말 쪽 */
+    const sc = hit.length * 100 + hit.reduce((a, w) => a + Math.min(w.length, 6) * tw.get(w), 0);
+    if (sc > bs){ bs = sc; best = i; bw = hit; }
+  });
+  if (best < 0) return null;
+  /* 한 글자 겹침처럼 약한 것은 버림: 두 글자짜리 흔한 말 하나만 겹치면 첫 화면이 낫습니다 */
+  if (bw.length === 1 && bw[0].length < 3 && ws.length > 1) return null;
+  /* 긴 말이 짧은 말을 품으면 짧은 말은 빼고 넘김(학교폭력 ⊃ 폭력) */
+  const words = bw.filter(w => !bw.some(o => o !== w && o.includes(w)));
+  return { d, key, s, sc:bs, cnt, snip:d.list[best], words, orig:q };
+}
+function toolHref(s, q){
+  q = q === undefined ? query : q;
+  if (!q || !DEEP || !DEEP_QLINK.has(keyOf(s))) return s.u;
+  if (QH_KEY !== q){ QH_KEY = q; QH = new Map(); }
+  if (!QH.has(keyOf(s))){ const h = siteDeepHit(s, q); QH.set(keyOf(s), h ? deepUrl(h) : s.u); }
+  return QH.get(keyOf(s));
 }
 /* 카드의 소식 줄: 「—」 앞 요약만, 자세한 내용은 「새 소식」 창에 */
 const newsShort = t => String(t || "").split(/\s+—\s+/)[0].split(/(?:을|를)\s*(?:보탰|더했|고쳤|바꿨)(?:고|습니다)/)[0].replace(/\([^)]*\)/g, "").replace(/\s{2,}/g, " ").trim();
@@ -2023,8 +2053,13 @@ function pcard(it){
 const MONTH_NO = TODAY0.getMonth() + 1;
 function mcard(s, best, label){
   const p = partOf(s.p);
-  return `<button type="button" class="mcard${best ? " best" : ""}" data-go="${keyOf(s)}" style="--k:${p.color};--kl:${p.light}">
-    ${best ? `<span class="mb">${label || "가장 잘 맞는 도구"}</span>` : ""}<span class="mt">${esc(best ? s.t : s.tag)}</span><span class="mm">${esc(best ? s.d : (s.m || s.t))}</span><span class="ma" aria-hidden="true">›</span></button>`;
+  const inner = `${best ? `<span class="mb">${label || "가장 잘 맞는 도구"}</span>` : ""}<span class="mt">${esc(best ? s.t : s.tag)}</span><span class="mm">${esc(best ? s.d : (s.m || s.t))}</span>`;
+  /* 검색 중이면 누르자마자 도구를 새 창으로(질문 내용이 있는 자리로) 엽니다 */
+  if (query){
+    const u = toolHref(s), deep = u !== s.u;
+    return `<a class="mcard${best ? " best" : ""}" data-key="${keyOf(s)}" href="${esc(u)}" target="_blank" rel="noopener" style="--k:${p.color};--kl:${p.light}" title="${deep ? "질문 내용이 있는 자리로 열기" : "도구 열기"}">${inner}<span class="ma" aria-hidden="true">${deep ? "↗" : "›"}</span></a>`;
+  }
+  return `<button type="button" class="mcard${best ? " best" : ""}" data-go="${keyOf(s)}" style="--k:${p.color};--kl:${p.light}">${inner}<span class="ma" aria-hidden="true">›</span></button>`;
 }
 function renderQuick(items){
   const box = $("#monthly");
@@ -2421,16 +2456,17 @@ document.addEventListener("click", e => {
 });
 /* 제목 링크도 같은 안내를 거치게 */
 document.addEventListener("click", e => {
-  const a = e.target.closest(".item h3 a"); if (!a) return;
-  const s = SITES.find(x => keyOf(x) === a.closest(".item").dataset.key);
+  const a = e.target.closest(".item h3 a, a.mcard[data-key]"); if (!a) return;
+  const s = SITES.find(x => keyOf(x) === (a.dataset.key || a.closest(".item").dataset.key));
   if (s && s.pc && isNarrow()){ e.preventDefault(); openModal("pc", s); }
 });
 
 function openTool(s){
   if (!s) return;
   if (s.pc && isNarrow()){ openModal("pc", s); return; }
-  trackOpen(s.u);
-  window.open(s.u, "_blank", "noopener");
+  const u = toolHref(s);      /* 검색 중이면 질문 내용이 있는 자리로 */
+  trackOpen(u);
+  window.open(u, "_blank", "noopener");
 }
 /* 새 창으로 열리는 링크(카드 제목·길잡이·도구 안 내용·「그래도 열기」 등)를 누르면 셉니다.
    휴대폰에서 PC 권장 도구처럼 열기를 막은 경우(defaultPrevented)는 세지 않습니다. */
@@ -2484,7 +2520,7 @@ function openModal(kind, s){
       링크를 복사해 두었다가 컴퓨터에서 여시면 편합니다.</p>
       <div class="row">
         <button data-modalcopy="${esc(s.u)}">링크 복사</button>
-        <a class="primary" href="${esc(s.u)}" target="_blank" rel="noopener" data-close>그래도 열기</a>
+        <a class="primary" href="${esc(toolHref(s))}" target="_blank" rel="noopener" data-close>그래도 열기</a>
       </div>`;
   } else {
     markTipDone("qr");
@@ -2924,7 +2960,7 @@ function chatChips(list){   /* list: [[글자, 동작, 흐리게], …] 동작 =
 function chatCard(s, main, text){
   const p = partOf(s.p);
   /* 질문 낱말이 이 도구 안에도 있고 ?q= 를 받는 도구면, 그 내용 자리로 바로 엽니다 */
-  const h = text && DEEP && DEEP_QLINK.has(keyOf(s)) ? deepSearch(text).find(x => x.key === keyOf(s)) : null;
+  const h = text && DEEP && DEEP_QLINK.has(keyOf(s)) ? siteDeepHit(s, text) : null;
   const href = h ? deepUrl(h) : s.u;
   const d = document.createElement("div");
   d.className = "ch-card" + (main ? " main" : "");
