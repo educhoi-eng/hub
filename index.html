@@ -1344,6 +1344,7 @@ const ACT_BUDGET = new RegExp("(" + ACT_WORDS + ").{0,16}(예산|항목|비목|�
    [질문 꼴, 넘길 낱말(함수면 찾은 말로 만듦)] — 위에서부터 먼저 맞는 것 하나 */
 const SITE_JUMP = {
   "1-25": [
+    [/산업\s*안전\s*보건\s*관리\s*비/, "산업안전보건관리"],
     /* 사업 이름에 ‘강사비’가 들어 있어도 강사수당 화면이 아니라 그 사업으로 */
     [/수업\s*시수\s*경감|경감\s*강사비|교무\s*행정\s*지원팀/, "수업시수 경감 강사비"],
     [/(요구서|엑셀).{0,6}점검기?|점검기/, "요구서 점검기"],
@@ -1653,6 +1654,42 @@ function stemKo(w){
 function qWords(q){
   return String(q).toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, " ").split(/\s+/).filter(Boolean);
 }
+/* ══ 보호 낱말: 쪼개서 읽으면 안 되는 말 ══════════
+   이 말 속에 우연히 들어 있는 짧은 낱말은 없는 것으로 봅니다(안‘전보’건 → 전보 ✕, 대‘학원’ → 학원 ✕).
+   비슷한 오인이 또 나오면 여기에 낱말만 더하면 됩니다. */
+const GUARD_WORDS = ["안전보건", "안전보호", "대학원"];
+const GUARD_RE = new RegExp(GUARD_WORDS.join("|"), "g");
+/* 글의 [from, to) 자리가 보호 낱말의 일부분일 뿐인지 */
+function inGuard(text, from, to){
+  return [...String(text).matchAll(GUARD_RE)].some(m => from >= m.index && to <= m.index + m[0].length && to - from < m[0].length);
+}
+/* 현장 말 규칙이 맞는지: 보호 낱말의 일부에만 걸린 것은 빼고 봅니다 */
+function synHit(re, q){
+  if (!re.test(q)) return false;
+  if (!String(q).match(GUARD_RE)) return true;
+  return [...String(q).matchAll(new RegExp(re.source, re.flags.replace("g", "") + "g"))].some(m => !inGuard(q, m.index, m.index + m[0].length));
+}
+/* 붙여 쓴 말 w 안에 도구 낱말 x가 제대로 들어 있는지(보호 낱말의 일부면 아님) */
+function hasPart(w, x){
+  for (let i = w.indexOf(x); i >= 0; i = w.indexOf(x, i + 1)) if (!inGuard(w, i, i + x.length)) return true;
+  return false;
+}
+/* ══ 산업안전보건: 네 도구에 나뉘어 있는 주제 ══════════
+   목적을 함께 적으면(예산·담당·교육자료·건강진단) 그 도구를 앞에, 목적이 없으면 네 도구를 모두 보여 줍니다.
+   길잡이는 목적이 없을 때 되묻습니다(CHAT_ASK). [목적 말, 도구 순서] — 위에서부터 먼저 맞는 것 하나 */
+const SAFETY_RE = /산업\s*안전|안전\s*보건(?!\s*(교사|선생|실|일지|소))|산안법/;
+const SAFETY_ALL = ["1-25", "1-6", "1-19", "1-2"];
+const SAFETY_JOBS = [
+  [/건강\s*진단|검진|확진\s*검사|공가|휴가/, ["1-2", "1-19"]],
+  [/예산|비용|경비|관리비|가산금|편성|품의|금액|얼마|(^|\s)돈/, ["1-25", "1-19"]],
+  [/담당|분장|누가|누구|맡/, ["1-19", "1-6"]],
+  [/물질\s*안전|msds|교육|자료|서식|양식|제출|점검|대응|사고|재해|게시|포스터|위험성/i, ["1-6", "1-19"]]
+];
+function safetyKeys(q){
+  if (!SAFETY_RE.test(q)) return null;
+  const j = SAFETY_JOBS.find(([re]) => re.test(q));
+  return j ? j[1] : SAFETY_ALL;
+}
 /* 질문 → [{w, wt}] 낱말 목록 */
 function queryTerms(q){
   const map = new Map();
@@ -1663,7 +1700,7 @@ function queryTerms(q){
     if (STOP.has(w)) return;
     add(w, LOW.has(w) ? 0.35 : 1);
   });
-  SYNS.forEach(([re, words]) => { if (re.test(q)) words.split(/\s+/).forEach(x => { const [w, b] = x.toLowerCase().split("^"); add(w, (LOW.has(w) ? 0.5 : 1.3) * (b ? +b : 1)); }); });
+  SYNS.forEach(([re, words]) => { if (synHit(re, q)) words.split(/\s+/).forEach(x => { const [w, b] = x.toLowerCase().split("^"); add(w, (LOW.has(w) ? 0.5 : 1.3) * (b ? +b : 1)); }); });
   return [...map].map(([w, wt]) => ({ w, wt }));
 }
 /* 도구별 색인: 이름·태그(3) > 키워드(2) > 설명(1) */
@@ -1684,6 +1721,8 @@ function idfOf(w){
 function fieldHit(d, w){ return d.T.includes(w) ? 3 : d.K.includes(w) ? 2 : d.D.includes(w) ? 1 : 0; }
 function rankSites(q){
   if (!SIDX) buildSearchIndex();
+  const pin = safetyKeys(q);
+  if (pin) return pin.map((k, i) => ({ s:SITES.find(s => keyOf(s) === k), sc:40 - i * 5 })).filter(x => x.s);
   const terms = queryTerms(q);
   if (!terms.length) return [];
   const idf = new Map();
@@ -1695,7 +1734,7 @@ function rankSites(q){
       if (f){ sc += wt * getIdf(w) * f * (1 + Math.min(w.length, 6) * 0.08); return; }
       /* 띄어 쓰지 않은 말: 질문 낱말 안에 도구 키워드가 들어 있으면 */
       if (w.length >= 3){
-        const t = d.toks.find(x => x.length >= 2 && x.length < w.length && w.includes(x) && !STOP.has(x) && !LOW.has(x));
+        const t = d.toks.find(x => x.length >= 2 && x.length < w.length && hasPart(w, x) && !STOP.has(x) && !LOW.has(x));
         if (t){ sc += wt * getIdf(t) * fieldHit(d, t) * 0.7; }
       }
     });
@@ -2816,6 +2855,7 @@ const CHAT_MENU = [
 ];
 /* 짧고 애매한 질문이면 한 번 되묻습니다: [이런 말이 있고, 이런 말이 없으면, 이렇게 묻기(숫자는 CHAT_MENU 번호)] */
 const CHAT_ASK = [
+  [SAFETY_RE, new RegExp(SAFETY_JOBS.map(([re]) => re.source).join("|"), "i"), { ask:"산업안전보건의 어떤 점이 궁금하세요?", opts:[["예산 편성","goq:1-25|산업안전보건"],["안전 대응·교육자료","goq:1-6|산업안전보건 교육자료"],["누가 맡는 일인지","goq:1-19|산업안전보건"],["건강진단과 공가","goq:1-2|산업안전보건 건강진단"]] }],
   [/결석|빠지|안\s*나와|못\s*나와|안\s*와/, /아프|아파|병원|감염|전염|독감|수두|체험|여행|연락|무단|미인정|학원|코로나|장기|가정\s*방문|경찰|며칠째|일주일|감기|열|결혼|경조사|선수|대회|조퇴|장례|사망|돌아가|상을|친척|할머니|할아버지|태풍|폭우|폭설|지진|천재|면접|실기|학폭|학교\s*폭력|불안|우울|마음|전학|개학|신고서|증빙|진단서|서류|언제까지|기한|미세\s*먼지|생리/, 1],
   [/전학|전입|전출/, /외국|국적|다문화|졸업|진급|귀국|학교\s*폭력|학폭|가해|피해|강제|[1-9]\s*호|조치/, { ask:"어떤 전학인가요?", opts:[["일반 전입·전출","1-20"],["외국 국적·외국에서 온 학생","1-3"]] }],
   [/상담/, /민원|준비|친구|관계|주간|연습/, { ask:"어떤 상담인가요?", opts:[["학부모 상담 준비·연습","4-5"],["상담인지 민원인지 구분","4-6"],["친구 관계 고민","4-2"]] }],
@@ -3529,6 +3569,8 @@ function chatAct(a){
   const askedQ = chat.log.dataset.q || "";
   if (a.startsWith("menu:")){ const m = CHAT_MENU[+a.slice(5)]; chatSay(esc(m.label), "me"); chatRender({ type:"ask", ask:m.ask, opts:m.opts }); }
   else if (a.startsWith("go:")){ const s = siteBy(a.slice(3)); if (s){ chatSay(esc(s.m || s.tag), "me"); chatRender({ type:"tools", keys:[keyOf(s)] }, askedQ); } }
+  /* goq:키|찾을 말 — 고른 목적에 맞는 말로 그 도구 속 자리를 엽니다 */
+  else if (a.startsWith("goq:")){ const [k, gq] = a.slice(4).split("|"), s = siteBy(k), b = [...chat.log.querySelectorAll("[data-ca]")].filter(x => x.dataset.ca === a).pop(); if (s){ chatSay(esc(b ? b.textContent : s.m || s.tag), "me"); chatRender({ type:"tools", keys:[k] }, gq); } }
   else if (a.startsWith("asp:")){ const b = [...chat.log.querySelectorAll("[data-ca]")].filter(x => x.dataset.ca === a).pop(); chatSay(esc(b ? b.textContent : aspectBy(a.slice(4)).label), "me"); chatAspect(a.slice(4)); }
   else if (a === "miss"){ chatSay("찾는 게 없어요", "me"); chatMiss(); }
   else if (a === "write"){ chatWrite(); }
